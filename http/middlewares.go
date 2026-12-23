@@ -25,8 +25,6 @@ const (
 func useMiddlewares(e *echo.Echo, allowedOrigins []string) {
 	e.Use(
 		corsMiddleware(allowedOrigins),
-		middleware.ContextTimeout(10*time.Second),
-		middleware.Recover(),
 		// Correlation-ID runs first: available in context for the request log middleware.
 		func(next echo.HandlerFunc) echo.HandlerFunc {
 			return func(c *echo.Context) error {
@@ -53,6 +51,9 @@ func useMiddlewares(e *echo.Echo, allowedOrigins []string) {
 			}
 		},
 		requestLogMiddleware,
+		// Inside requestLogMiddleware, so timeouts (503) and panics (500) reach it as their final errors.
+		middleware.ContextTimeout(10*time.Second),
+		middleware.Recover(),
 	)
 }
 
@@ -144,21 +145,23 @@ func requestLogMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 		ctx := c.Request().Context()
 
 		status := http.StatusOK
+		committed := false
 		if echoResp, unwrapErr := echo.UnwrapResponse(c.Response()); unwrapErr == nil {
 			status = echoResp.Status
+			committed = echoResp.Committed
+		}
+		// The error handler runs after this middleware, so resolve the status it will send.
+		if err != nil && !committed {
+			_, status = httpErrorResponseFromErr(err)
 		}
 
-		logger := log.FromContext(ctx).With(
+		// The error itself is logged by EchoErrorHandler, with the same correlation_id.
+		log.FromContext(ctx).With(
 			"URI", c.Request().RequestURI,
 			"status", status,
 			"method", c.Request().Method,
 			"duration", duration.String(),
-		)
-		if err != nil {
-			logger = logger.With("error", err)
-		}
-
-		logger.Info("Request done")
+		).Info("Request done")
 		return err
 	}
 }

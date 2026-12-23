@@ -12,16 +12,17 @@ import (
 )
 
 func EchoErrorHandler(c *echo.Context, err error) {
+	ctx := c.Request().Context()
+	logger := log.FromContext(ctx)
+
+	// Log before the committed check: this is the only place the error is logged.
+	logger.Error("Handling HTTP error", "error", err)
+
 	if echoResp, unwrapErr := echo.UnwrapResponse(c.Response()); unwrapErr == nil && echoResp.Committed {
 		return
 	}
 
-	ctx := c.Request().Context()
-	logger := log.FromContext(ctx)
-
 	httpErrorResponse, httpStatus := httpErrorResponseFromErr(err)
-
-	logger.Error("Handling HTTP error", "error", err)
 
 	if err := c.JSON(httpStatus, httpErrorResponse); err != nil {
 		logger.Error("Failed to send error response", "error", err)
@@ -46,9 +47,10 @@ func httpErrorResponseFromErr(err error) (HttpErrorResponse, int) {
 	statusCode := http.StatusInternalServerError
 	errorSlug := "internal_server_error"
 
-	var he *echo.HTTPError
-	if errors.As(err, &he) {
-		statusCode = he.Code
+	// Echo's built-in errors (ErrNotFound, ErrMethodNotAllowed...) are not *echo.HTTPError, so match the interface.
+	var sc echo.HTTPStatusCoder
+	if errors.As(err, &sc) && sc.StatusCode() != 0 {
+		statusCode = sc.StatusCode()
 		publicError = http.StatusText(statusCode)
 		errorSlug = strings.ToLower(strings.ReplaceAll(publicError, " ", "_"))
 

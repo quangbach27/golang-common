@@ -1,6 +1,6 @@
 module github.com/quangbach27/golang-common
 
-go 1.27.0
+go 1.27.5
 
 require (
 	github.com/cenkalti/backoff/v5 v5.0.3
