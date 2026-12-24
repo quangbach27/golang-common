@@ -155,6 +155,12 @@ func requestLogMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 			_, status = httpErrorResponseFromErr(err)
 		}
 
+		// Healthy health checks are noise; failing ones are still logged.
+		path := c.Request().URL.Path
+		if path == "/healthz" && status < http.StatusBadRequest {
+			return err
+		}
+
 		// The error itself is logged by EchoErrorHandler, with the same correlation_id.
 		log.FromContext(ctx).With(
 			"URI", c.Request().RequestURI,
