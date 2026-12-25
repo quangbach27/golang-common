@@ -1,13 +1,12 @@
 package http
 
 import (
-	"bufio"
-	"bytes"
-	"errors"
-	"io"
+	"crypto/sha256"
+	"crypto/subtle"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
 	"uuid"
 
@@ -20,41 +19,135 @@ import (
 const (
 	TestNameHeader          = "TestName"
 	CorrelationIDHttpHeader = "Correlation-ID"
+	OriginSecretHeader      = "X-Origin-Secret"
+
+	healthzPath = "/healthz"
+
+	// ipv6LimitPrefixBits groups IPv6 clients by /64, the block a single client typically controls.
+	ipv6LimitPrefixBits = 64
 )
 
-func useMiddlewares(e *echo.Echo, allowedOrigins []string) {
-	e.Use(
-		corsMiddleware(allowedOrigins),
-		// Correlation-ID runs first: available in context for the request log middleware.
-		func(next echo.HandlerFunc) echo.HandlerFunc {
-			return func(c *echo.Context) error {
-				req := c.Request()
-				ctx := req.Context()
-
-				reqCorrelationID := req.Header.Get(CorrelationIDHttpHeader)
-				if reqCorrelationID == "" {
-					reqCorrelationID = uuid.NewV4().String()
-				}
-
-				logger := slog.With("correlation_id", reqCorrelationID)
-
-				if testName := c.Request().Header.Get(TestNameHeader); testName != "" {
-					logger = logger.With("test_name", testName)
-				}
-
-				ctx = log.ToContext(ctx, logger)
-				ctx = ContextWithCorrelationID(ctx, reqCorrelationID)
-				c.SetRequest(req.WithContext(ctx))
-				c.Response().Header().Set(CorrelationIDHttpHeader, reqCorrelationID)
-
-				return next(c)
-			}
-		},
+func useMiddlewares(e *echo.Echo, config *EchoServerConfig) {
+	middlewares := []echo.MiddlewareFunc{
+		// CORS runs first: browsers can only read error responses (403, 429...) that carry CORS headers.
+		corsMiddleware(config.AllowedOrigins),
+		// Correlation-ID runs before the request log, which reads the logger from the context.
+		correlationIDMiddleware,
+		// Everything below is inside requestLogMiddleware, so rejections, timeouts (503)
+		// and panics (500) reach it as their final errors.
 		requestLogMiddleware,
-		// Inside requestLogMiddleware, so timeouts (503) and panics (500) reach it as their final errors.
+	}
+
+	if config.OriginSecret != "" {
+		middlewares = append(middlewares, originSecretMiddleware(config.OriginSecret))
+	}
+	if config.RateLimitPerSecond > 0 {
+		middlewares = append(middlewares, rateLimitMiddleware(config))
+	}
+
+	middlewares = append(middlewares,
+		middleware.BodyLimit(config.MaxBodyBytes),
 		middleware.ContextTimeout(10*time.Second),
 		middleware.Recover(),
 	)
+
+	e.Use(middlewares...)
+}
+
+func correlationIDMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		req := c.Request()
+		ctx := req.Context()
+
+		reqCorrelationID := req.Header.Get(CorrelationIDHttpHeader)
+		if reqCorrelationID == "" {
+			reqCorrelationID = uuid.NewV4().String()
+		}
+
+		logger := slog.With("correlation_id", reqCorrelationID)
+
+		if testName := c.Request().Header.Get(TestNameHeader); testName != "" {
+			logger = logger.With("test_name", testName)
+		}
+
+		ctx = log.ToContext(ctx, logger)
+		ctx = ContextWithCorrelationID(ctx, reqCorrelationID)
+		c.SetRequest(req.WithContext(ctx))
+		c.Response().Header().Set(CorrelationIDHttpHeader, reqCorrelationID)
+
+		return next(c)
+	}
+}
+
+// isHealthz matches the registered route pattern, not the URL, so a catch-all route can't be used as a bypass.
+func isHealthz(c *echo.Context) bool {
+	return c.Path() == healthzPath
+}
+
+// originSecretMiddleware rejects requests that did not come through the proxy that knows the secret.
+func originSecretMiddleware(secret string) echo.MiddlewareFunc {
+	// Hashing gives equal-length inputs, so the comparison doesn't leak the secret's length.
+	want := sha256.Sum256([]byte(secret))
+
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			if isHealthz(c) {
+				return next(c)
+			}
+
+			got := sha256.Sum256([]byte(c.Request().Header.Get(OriginSecretHeader)))
+			if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+				return echo.ErrForbidden
+			}
+
+			return next(c)
+		}
+	}
+}
+
+func rateLimitMiddleware(config *EchoServerConfig) echo.MiddlewareFunc {
+	return middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
+		Skipper: isHealthz,
+		Store: middleware.NewRateLimiterMemoryStoreWithConfig(middleware.RateLimiterMemoryStoreConfig{
+			Rate:  config.RateLimitPerSecond,
+			Burst: config.RateLimitBurst,
+		}),
+		IdentifierExtractor: func(c *echo.Context) (string, error) {
+			return clientIPKey(c.Request(), config.ClientIPHeader), nil
+		},
+	})
+}
+
+// clientIPKey returns the rate limiter key of the client: its IPv4 address or its IPv6 /64 prefix.
+// The peer address is used when header is empty, or is not exactly one valid IP address in the request.
+func clientIPKey(req *http.Request, header string) string {
+	if header != "" {
+		if values := req.Header.Values(header); len(values) == 1 {
+			if addr, err := netip.ParseAddr(values[0]); err == nil {
+				return ipKey(addr)
+			}
+		}
+	}
+
+	host, _, err := net.SplitHostPort(req.RemoteAddr)
+	if err != nil {
+		host = req.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+
+	return ipKey(addr)
+}
+
+func ipKey(addr netip.Addr) string {
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String()
+	}
+
+	return netip.PrefixFrom(addr, ipv6LimitPrefixBits).Masked().String()
 }
 
 func corsMiddleware(allowedOrigins []string) echo.MiddlewareFunc {
@@ -75,7 +168,7 @@ func corsMiddleware(allowedOrigins []string) echo.MiddlewareFunc {
 			CorrelationIDHttpHeader,
 			TestNameHeader,
 		},
-		ExposeHeaders:    []string{CorrelationIDHttpHeader},
+		ExposeHeaders:    []string{CorrelationIDHttpHeader, echo.HeaderRetryAfter},
 		AllowCredentials: true,
 		MaxAge:           300,
 	}
@@ -95,49 +188,8 @@ func corsMiddleware(allowedOrigins []string) echo.MiddlewareFunc {
 	return middleware.CORSWithConfig(corsConfig)
 }
 
-type bodyCapturingWriter struct {
-	io.Writer
-	http.ResponseWriter
-}
-
-func (w *bodyCapturingWriter) WriteHeader(code int) {
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *bodyCapturingWriter) Write(b []byte) (int, error) {
-	return w.Writer.Write(b)
-}
-
-func (w *bodyCapturingWriter) Flush() {
-	err := http.NewResponseController(w.ResponseWriter).Flush()
-	if err != nil && !errors.Is(err, http.ErrNotSupported) {
-		slog.Warn("response writer flush failed", "error", err)
-	}
-}
-
-func (w *bodyCapturingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(w.ResponseWriter).Hijack()
-}
-
-func (w *bodyCapturingWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
-}
-
 func requestLogMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c *echo.Context) error {
-		// Read request body and restore it for the handler.
-		var reqBody []byte
-		if c.Request().Body != nil {
-			reqBody, _ = io.ReadAll(c.Request().Body)
-		}
-		c.Request().Body = io.NopCloser(bytes.NewBuffer(reqBody))
-
-		// Capture response body via MultiWriter.
-		resBody := new(bytes.Buffer)
-		respWriter := c.Response()
-		mw := io.MultiWriter(respWriter, resBody)
-		c.SetResponse(&bodyCapturingWriter{Writer: mw, ResponseWriter: respWriter})
-
 		start := time.Now()
 		err := next(c)
 		duration := time.Since(start)
@@ -156,8 +208,7 @@ func requestLogMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 		}
 
 		// Healthy health checks are noise; failing ones are still logged.
-		path := c.Request().URL.Path
-		if path == "/healthz" && status < http.StatusBadRequest {
+		if c.Request().URL.Path == healthzPath && status < http.StatusBadRequest {
 			return err
 		}
 

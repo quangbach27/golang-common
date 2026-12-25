@@ -1,6 +1,7 @@
 package http
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v5"
+	"github.com/stretchr/testify/require"
 
 	"github.com/quangbach27/golang-common/http/auth"
 )
@@ -69,6 +71,93 @@ func TestEchoServerConfig_Validate(t *testing.T) {
 			},
 			wantErr:   true,
 			wantParts: []string{"read header timeout must be positive"},
+		},
+		{
+			name: "zero read timeout",
+			mutate: func(c *EchoServerConfig) {
+				c.ReadTimeout = 0
+			},
+			wantErr:   true,
+			wantParts: []string{"read timeout must be positive"},
+		},
+		{
+			name: "negative write timeout",
+			mutate: func(c *EchoServerConfig) {
+				c.WriteTimeout = -time.Second
+			},
+			wantErr:   true,
+			wantParts: []string{"write timeout must not be negative"},
+		},
+		{
+			name: "zero write timeout is valid",
+			mutate: func(c *EchoServerConfig) {
+				c.WriteTimeout = 0
+			},
+			wantErr: false,
+		},
+		{
+			name: "zero max body bytes",
+			mutate: func(c *EchoServerConfig) {
+				c.MaxBodyBytes = 0
+			},
+			wantErr:   true,
+			wantParts: []string{"max body bytes must be positive"},
+		},
+		{
+			name: "negative rate limit",
+			mutate: func(c *EchoServerConfig) {
+				c.RateLimitPerSecond = -1
+			},
+			wantErr:   true,
+			wantParts: []string{"rate limit per second must be a non-negative number"},
+		},
+		{
+			name: "NaN rate limit",
+			mutate: func(c *EchoServerConfig) {
+				c.RateLimitPerSecond = math.NaN()
+			},
+			wantErr:   true,
+			wantParts: []string{"rate limit per second must be a non-negative number"},
+		},
+		{
+			name: "infinite rate limit",
+			mutate: func(c *EchoServerConfig) {
+				c.RateLimitPerSecond = math.Inf(1)
+			},
+			wantErr:   true,
+			wantParts: []string{"rate limit per second must be a non-negative number"},
+		},
+		{
+			name: "negative rate limit burst",
+			mutate: func(c *EchoServerConfig) {
+				c.RateLimitPerSecond = 1
+				c.RateLimitBurst = -1
+			},
+			wantErr:   true,
+			wantParts: []string{"rate limit burst must not be negative"},
+		},
+		{
+			name: "rate limit burst without rate",
+			mutate: func(c *EchoServerConfig) {
+				c.RateLimitBurst = 5
+			},
+			wantErr:   true,
+			wantParts: []string{"rate limit burst requires rate limit per second"},
+		},
+		{
+			name: "rate limit without burst is valid",
+			mutate: func(c *EchoServerConfig) {
+				c.RateLimitPerSecond = 0.5
+			},
+			wantErr: false,
+		},
+		{
+			name: "origin secret with whitespace",
+			mutate: func(c *EchoServerConfig) {
+				c.OriginSecret = "secret\n"
+			},
+			wantErr:   true,
+			wantParts: []string{"origin secret must not have leading or trailing whitespace"},
 		},
 		{
 			name: "empty allowed origins",
@@ -259,4 +348,34 @@ func TestNewEchoServerWithTokenVerifier_SkipPaths(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEchoServerConfig_Defaults(t *testing.T) {
+	c := validConfig()
+
+	require.EqualValues(t, 1024*1024, c.MaxBodyBytes)
+	require.Zero(t, c.RateLimitPerSecond)
+	require.Zero(t, c.RateLimitBurst)
+	require.Empty(t, c.ClientIPHeader)
+	require.Empty(t, c.OriginSecret)
+	require.Equal(t, 10*time.Second, c.ReadHeaderTimeout)
+	require.Equal(t, 30*time.Second, c.ReadTimeout)
+	require.Equal(t, 30*time.Second, c.WriteTimeout)
+}
+
+func TestEchoServerConfig_ApplyTimeouts(t *testing.T) {
+	c := validConfig()
+	c.IdleTimeout = 1 * time.Second
+	c.ReadHeaderTimeout = 2 * time.Second
+	c.ReadTimeout = 3 * time.Second
+	c.WriteTimeout = 0
+
+	// Echo presets some timeouts, they must be overridden.
+	s := &http.Server{ReadTimeout: time.Minute, WriteTimeout: time.Minute}
+	require.NoError(t, c.applyTimeouts(s))
+
+	require.Equal(t, 1*time.Second, s.IdleTimeout)
+	require.Equal(t, 2*time.Second, s.ReadHeaderTimeout)
+	require.Equal(t, 3*time.Second, s.ReadTimeout)
+	require.Zero(t, s.WriteTimeout)
 }
