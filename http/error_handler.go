@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -15,14 +16,20 @@ func EchoErrorHandler(c *echo.Context, err error) {
 	ctx := c.Request().Context()
 	logger := log.FromContext(ctx)
 
+	httpErrorResponse, httpStatus := httpErrorResponseFromErr(err)
+
+	// Client errors are expected, only server errors need attention.
+	level := slog.LevelInfo
+	if httpStatus >= http.StatusInternalServerError {
+		level = slog.LevelError
+	}
+
 	// Log before the committed check: this is the only place the error is logged.
-	logger.Error("Handling HTTP error", "error", err)
+	logger.Log(ctx, level, "Handling HTTP error", "error", err)
 
 	if echoResp, unwrapErr := echo.UnwrapResponse(c.Response()); unwrapErr == nil && echoResp.Committed {
 		return
 	}
-
-	httpErrorResponse, httpStatus := httpErrorResponseFromErr(err)
 
 	if err := c.JSON(httpStatus, httpErrorResponse); err != nil {
 		logger.Error("Failed to send error response", "error", err)
